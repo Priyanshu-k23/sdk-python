@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from json import JSONDecodeError
 from time import monotonic, sleep
 from typing import Any, TypeAlias, cast
 from urllib.parse import urlsplit
@@ -147,10 +148,10 @@ def base_url(value: str) -> str:
     return value.rstrip("/")
 
 
-def invalid_response() -> ProoflineError:
-    return ProoflineError(
-        0, "urn:proofline:sdk:invalid-response", "Proofline returned an invalid API response."
-    )
+def invalid_response(
+    detail: str = "Proofline returned an invalid API response.",
+) -> ProoflineError:
+    return ProoflineError(0, "urn:proofline:sdk:invalid-response", detail)
 
 
 def network_error(error: httpx2.HTTPError) -> ProoflineError:
@@ -161,16 +162,27 @@ def network_error(error: httpx2.HTTPError) -> ProoflineError:
     )
 
 
+RESPONSE_RECEIVED: ContextVar[bool | None] = ContextVar("proofline_response_received", default=None)
+
+
 @contextmanager
 def operation_errors() -> Iterator[None]:
+    marker = RESPONSE_RECEIVED.set(False)
     try:
         yield
     except ProoflineError:
         raise
     except httpx2.HTTPError as error:
         raise network_error(error) from None
-    except Exception:
+    except Exception as error:
+        if RESPONSE_RECEIVED.get():
+            if isinstance(error, JSONDecodeError):
+                raise invalid_response("Proofline returned malformed JSON.") from None
+            if isinstance(error, KeyError):
+                raise invalid_response("Proofline response is missing required fields.") from None
         raise invalid_response() from None
+    finally:
+        RESPONSE_RECEIVED.reset(marker)
 
 
 def timeout_error() -> ProoflineError:
@@ -458,6 +470,8 @@ class RetryTransport(httpx2.BaseTransport):
                 raise unreadable_problem(response.status_code)
             response.stream = DeadlineStream(response.stream, response.status_code, deadline)
             if 200 <= response.status_code < 300:
+                if RESPONSE_RECEIVED.get() is not None:
+                    RESPONSE_RECEIVED.set(True)
                 return response
             try:
                 response.read()
@@ -509,6 +523,8 @@ class AsyncRetryTransport(httpx2.AsyncBaseTransport):
                 raise unreadable_problem(response.status_code)
             response.stream = AsyncDeadlineStream(response.stream, response.status_code, deadline)
             if 200 <= response.status_code < 300:
+                if RESPONSE_RECEIVED.get() is not None:
+                    RESPONSE_RECEIVED.set(True)
                 return response
             try:
                 await response.aread()
