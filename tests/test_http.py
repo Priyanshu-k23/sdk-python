@@ -2586,3 +2586,30 @@ async def test_export_ndjson_preserves_unicode_line_separators(mode: str) -> Non
                 assert len(exported.rows) == 1
                 assert exported.rows[0]["claim"] == row["claim"]
                 assert exported.next_cursor == "next-page"
+
+
+@MODES
+@pytest.mark.parametrize(
+    ("payload", "expected_detail"),
+    [
+        (
+            f"{PRIVATE} {TOKEN}".encode(),
+            "Proofline returned malformed JSON.",
+        ),
+        (
+            {"unexpected": f"{PRIVATE} {TOKEN}"},
+            "Proofline response is missing required fields.",
+        ),
+    ],
+)
+async def test_failure_diagnostics(mode: str, payload: Any, expected_detail: str) -> None:
+    with Server(lambda request, index: Reply(body=payload)) as server:
+        async with session(mode, server.url) as client:
+            with pytest.raises(ProoflineError) as raised:
+                await call(client, "get_finding", ORG, FINDING)
+
+            error = raised.value
+            assert error.type == "urn:proofline:sdk:invalid-response"
+            assert error.detail == expected_detail
+            assert TOKEN not in error.detail
+            assert PRIVATE not in error.detail
